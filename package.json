@@ -1,0 +1,9 @@
+{
+  "name": "task-organizer",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "serve": "node tools/serve.mjs 8080",
+    "seed": "node seed/build-seed.mjs"
+  }
+}

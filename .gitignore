@@ -1,0 +1,7 @@
+# Plaintext plan and secrets — never commit these
+seed/
+PASSPHRASE.local.txt
+*.backup.json
+tasks-backup-*.json
+node_modules/
+.claude/
