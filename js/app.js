@@ -843,7 +843,17 @@ async function loadRemote() {
   const res = await fetch(`${st.path}?t=${Date.now()}`, { cache: 'no-store' });
   if (res.status === 404) return null;
   if (!res.ok) throw new Error(`Could not load ${st.path} (${res.status}).`);
-  return { text: await res.text(), sha: null };
+  const text = await res.text();
+  return { text, sha: await blobSha(text) };
+}
+/** The version ID GitHub gives this content, so a copy opened without a token can still be checked for conflicts. */
+async function blobSha(text) {
+  const body = new TextEncoder().encode(text);
+  const head = new TextEncoder().encode(`blob ${body.length}\0`);
+  const all = new Uint8Array(head.length + body.length);
+  all.set(head); all.set(body, head.length);
+  const h = await crypto.subtle.digest('SHA-1', all);
+  return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
 async function sync() {
@@ -862,7 +872,7 @@ async function sync() {
   S.syncing = true; S.syncErr = false; renderSync();
   try {
     const remote = await ghGet(st);
-    if (remote && S.sha && remote.sha !== S.sha) {
+    if (remote && remote.sha !== S.sha) {
       S.syncing = false; renderSync();
       openModal(`<h2>Someone else saved first</h2>
         <p>The file on GitHub changed after you opened it.</p>
@@ -962,10 +972,13 @@ async function maybeRestoreDraft(pass) {
   if (!dr) return;
   try {
     const { data } = await decryptText(dr.text, pass);
-    const remoteNewer = dr.base !== S.sha && S.sha && dr.base;
+    // Drafts from before versions were tracked have no base: compare times instead.
+    const remoteNewer = dr.base ? dr.base !== S.sha : Date.parse(S.data.meta.updated) > dr.at;
     const when = new Date(dr.at).toLocaleString();
     if (confirm(`You have unsaved changes in this browser from ${when}.${remoteNewer ? '\n\nNote: the shared copy has changed since then.' : ''}\n\nOK = restore them, Cancel = discard them.`)) {
       S.data = normalize(data); S.dirty = true;
+      // Keep the version these edits started from, so saving warns if someone saved since.
+      if (remoteNewer) S.sha = dr.base || 'unknown';
     } else LS.del('draft');
   } catch { LS.del('draft'); }
 }
