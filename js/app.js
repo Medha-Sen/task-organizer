@@ -78,6 +78,10 @@ function toast(msg, kind = '') {
 const S = {
   data: null, crypt: null, sha: null, pass: null,
   dirty: false, syncing: false, syncErr: false,
+  rev: 0,          // goes up with every edit, so edits made during a save are not marked as saved
+  conflict: false, // someone else saved first; automatic saving waits until that is resolved
+  sent: null,      // version ID of this tab's last upload
+  prev: null, savedAt: 0, // version it replaced, and when
   view: ['calendar', 'week', 'timeline', 'checklist'].includes(LS.get('view')) ? LS.get('view') : 'calendar',
   cursor: today(),
   hidden: new Set(LS.get('hidden', [])),
@@ -147,15 +151,27 @@ let draftTimer;
 function saveDraft() {
   clearTimeout(draftTimer);
   draftTimer = setTimeout(async () => {
-    LS.set('draft', { text: await encryptWithKey(S.crypt, S.data), at: Date.now(), base: S.sha });
+    const text = await encryptWithKey(S.crypt, S.data);
+    if (S.dirty) LS.set('draft', { text, at: Date.now(), base: S.sha, sent: S.sent });
   }, 500);
 }
 function touch() {
   S.data.meta.updated = new Date().toISOString();
   S.dirty = true;
+  S.rev++;
   saveDraft();
+  queueSave();
   render();
 }
+/** Save to GitHub once editing has paused. Needs a token; waits while a conflict is unresolved. */
+const AUTOSAVE_MS = 10000;
+let autoTimer;
+function queueSave(ms = AUTOSAVE_MS) {
+  clearTimeout(autoTimer);
+  if (!S.dirty || S.conflict || !canSync()) return;
+  autoTimer = setTimeout(() => { if (S.dirty && !S.conflict && canSync() && navigator.onLine) sync(true); }, ms);
+}
+const modalOpen = () => !!$('#modal-root').innerHTML;
 function logTo(t, text) { t.history.push({ at: new Date().toISOString(), by: myName(), text }); }
 
 function rollup(t) {
@@ -218,9 +234,11 @@ function renderSync() {
   const b = $('#sync-btn');
   const sync = canSync();
   b.className = 'btn sync';
+  b.title = '';
   if (S.syncing) { b.textContent = 'Saving…'; b.classList.add('busy'); }
+  else if (S.conflict) { b.textContent = 'Resolve save'; b.title = 'Someone else saved first. Click to choose which version to keep.'; b.classList.add('err'); }
   else if (S.syncErr) { b.textContent = 'Retry save'; b.classList.add('err'); }
-  else if (S.dirty) { b.textContent = sync ? 'Save to GitHub' : 'Save…'; b.classList.add('dirty'); }
+  else if (S.dirty) { b.textContent = sync ? 'Save now' : 'Save…'; if (sync) b.title = 'Saves by itself about 10 seconds after your last change'; b.classList.add('dirty'); }
   else { b.textContent = sync ? 'Saved ✓' : 'Up to date'; b.title = 'Click to check for newer changes'; }
   $('#banner').innerHTML = sync ? '' : `View mode — edits stay in this browser. <a href="#" data-act="settings">Connect GitHub</a> to save.`;
 }
@@ -644,7 +662,7 @@ function addCategory({ name, group, color }) {
 function deleteTask(t) {
   if (!confirm(`Delete “${t.title}”${t.subtasks.length ? ` and its ${t.subtasks.length} subtasks` : ''}?`)) return false;
   S.data.tasks = S.data.tasks.filter((x) => x.id !== t.id);
-  toast(canSync() ? 'Task deleted. Click “Save to GitHub” to share the change.' : 'Task deleted.');
+  toast('Task deleted.');
   return true;
 }
 function saveEditor() {
@@ -683,7 +701,6 @@ function saveEditor() {
   if (i >= 0) S.data.tasks[i] = d; else S.data.tasks.push(d);
   closeModal();
   touch();
-  if (canSync()) toast('Task saved. Click “Save to GitHub” to share it.');
 }
 
 /* ============================== outlook / ics ============================== */
@@ -769,12 +786,12 @@ function openSettings() {
       <div class="grid"><label>Your name (on comments &amp; updates)<input name="name" value="${esc(st.name)}"></label>
       <label>Organizer title<input name="title" value="${esc(S.data.meta.title || '')}"></label></div></div>
     <div class="sec"><div class="sec-h">GitHub sync</div>
-      <p class="small muted">“Save to GitHub” commits the <b>encrypted</b> file to the repository. The token stays in this browser only and is never put in the data file.</p>
+      <p class="small muted">With a token, your changes save by themselves about 10 seconds after your last edit. Only the <b>encrypted</b> file is uploaded. The token stays in this browser.</p>
       <div class="grid"><label>Owner<input name="owner" value="${esc(st.owner || '')}"></label><label>Repository<input name="repo" value="${esc(st.repo || '')}"></label>
         <label>Branch<input name="branch" value="${esc(st.branch)}"></label><label>Data file<input name="path" value="${esc(st.path)}"></label></div>
       <label>Personal access token<input type="password" name="token" value="${esc(st.token)}" autocomplete="off" placeholder="github_pat_…"></label>
       <details class="small"><summary>How to make a token</summary>
-        <p><b>Repo owner:</b> GitHub → Settings → Developer settings → Fine-grained tokens → Generate. Repository access: <i>only this repository</i>. Permissions: <i>Contents → Read and write</i>.</p>
+        <p><b>Repo owner:</b> open <a href="https://github.com/settings/personal-access-tokens/new?name=task-organizer&amp;description=Save%20changes%20from%20the%20task%20organizer&amp;expires_in=180&amp;contents=write" target="_blank" rel="noopener noreferrer">GitHub’s new token page</a>. Repository access: <i>Only select repositories</i> → this one. Permissions: <i>Contents → Read and write</i>. Generate it, then paste it above.</p>
         <p><b>Collaborator:</b> fine-grained tokens only reach repositories you own, so use a <i>classic</i> token with the <code>repo</code> scope, or just view and leave comments for the owner to save.</p></details>
       <button class="btn sm" data-act="set-test">Test connection</button> <span id="test-out" class="small"></span></div>
     <div class="sec"><div class="sec-h">Planning</div>
@@ -809,12 +826,14 @@ function saveSettings() {
   const title = $('[name="title"]', r).value.trim();
   const changed = JSON.stringify(cats) !== JSON.stringify(S.data.categories) || title !== (S.data.meta.title || '');
   closeModal();
+  S.syncErr = false;
   if (changed) { S.data.categories = cats; S.data.meta.title = title; touch(); } else render();
+  queueSave(500);
   toast('Settings saved.');
 }
 function openPassChange() {
   openModal(`<h2>Change passphrase</h2>
-    <p class="small muted">The data is re-encrypted with the new passphrase. Click “Save to GitHub” afterwards. Anyone else who opens the organizer will need the new passphrase.</p>
+    <p class="small muted">The data is re-encrypted with the new passphrase at the next save. Anyone else who opens the organizer will need the new passphrase.</p>
     <div class="grid one"><label>New passphrase<input type="password" name="p1" autocomplete="new-password"></label>
     <label>Confirm<input type="password" name="p2" autocomplete="new-password"></label></div>
     <div class="errors" id="pass-err"></div>
@@ -830,15 +849,21 @@ async function changePass() {
   if (LS.get('pass')) LS.set('pass', p1);
   closeModal();
   touch();
-  toast('Passphrase changed. Save to GitHub to apply it to the shared copy.');
+  toast('Passphrase changed. It applies to the shared copy at the next save.');
 }
 
 /* ============================== load / save ============================== */
 async function loadRemote() {
   const st = settings();
   if (canSync()) {
-    const r = await ghGet(st);
-    return r ? { text: r.text, sha: r.sha } : null;
+    try {
+      const r = await ghGet(st);
+      return r ? { text: r.text, sha: r.sha } : null;
+    } catch (e) {
+      // An expired or mistyped token must not block opening the organizer.
+      if (e.status !== 401 && e.status !== 403) throw e;
+      toast('GitHub did not accept your token, so changes cannot be saved. Add a new one in Settings.', 'error');
+    }
   }
   const res = await fetch(`${st.path}?t=${Date.now()}`, { cache: 'no-store' });
   if (res.status === 404) return null;
@@ -856,9 +881,25 @@ async function blobSha(text) {
   return [...new Uint8Array(h)].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-async function sync() {
-  if (S.syncing) return;
-  if (!S.dirty && !S.syncErr) { await reloadRemote(false); return; }
+/** True if the version on GitHub came from someone else after this copy was opened. */
+function savedByOther(sha) {
+  if (sha === S.sha || sha === S.sent) return false; // S.sent: our own upload whose reply got lost
+  return !(sha === S.prev && Date.now() - S.savedAt < 60000); // GitHub can briefly return the version we just replaced
+}
+function showConflict() {
+  openModal(`<h2>Someone else saved first</h2>
+    <p>The file on GitHub changed after you opened it. Automatic saving is paused until you choose.</p>
+    <div class="modal-foot"><button class="btn danger ghost" data-act="force-save">Overwrite with my version</button><span class="grow"></span>
+    <button class="btn" data-act="modal-close">Cancel</button><button class="btn primary" data-act="merge-load">Load theirs, keep my comments</button></div>`);
+}
+function saveFailed(e, quiet) {
+  S.syncErr = true;
+  if (!quiet) toast(e.message, 'error');
+  if (![401, 403, 404].includes(e.status)) queueSave(e.status === 409 ? 3000 : 30000); // token problems need the user
+}
+async function sync(auto = false) {
+  if (S.syncing) { if (auto) queueSave(); return; }
+  if (!S.dirty && !S.syncErr) { if (!auto) await reloadRemote(false); return; }
   if (!canSync()) {
     openModal(`<h2>Save your changes</h2>
       <p>Your edits are kept (encrypted) in this browser. To share them:</p>
@@ -868,36 +909,42 @@ async function sync() {
       <button class="btn" data-act="modal-close">Close</button><button class="btn primary" data-act="settings">Open Settings</button></div>`);
     return;
   }
-  const st = settings();
+  const st = settings(), hadErr = S.syncErr;
+  clearTimeout(autoTimer);
   S.syncing = true; S.syncErr = false; renderSync();
   try {
     const remote = await ghGet(st);
-    if (remote && remote.sha !== S.sha) {
-      S.syncing = false; renderSync();
-      openModal(`<h2>Someone else saved first</h2>
-        <p>The file on GitHub changed after you opened it.</p>
-        <div class="modal-foot"><button class="btn danger ghost" data-act="force-save">Overwrite with my version</button><span class="grow"></span>
-        <button class="btn" data-act="modal-close">Cancel</button><button class="btn primary" data-act="merge-load">Load theirs, keep my comments</button></div>`);
+    if (remote && savedByOther(remote.sha)) {
+      S.conflict = true;
+      // Never replace a form someone is typing in.
+      if (modalOpen()) toast('Someone else saved first. Click “Resolve save” at the top when you are done here.', 'error');
+      else showConflict();
       return;
     }
-    await push(st, remote?.sha);
+    await push(st, remote && (remote.sha === S.prev ? S.sha : remote.sha));
   } catch (e) {
-    S.syncErr = true; toast(e.message, 'error');
+    saveFailed(e, auto && hadErr);
   } finally { S.syncing = false; renderSync(); }
 }
 async function push(st, sha) {
   S.data.meta.updated = new Date().toISOString();
+  const rev = S.rev;
   const text = await encryptWithKey(S.crypt, S.data);
+  S.sent = await blobSha(text);
+  if (S.dirty) LS.set('draft', { text, at: Date.now(), base: S.sha, sent: S.sent }); // in case the page closes before GitHub replies
   S.sha = await ghPut(st, text, sha, `Update tasks (${new Date().toISOString().slice(0, 16).replace('T', ' ')})`);
-  S.dirty = false; S.syncErr = false;
+  S.prev = sha; S.savedAt = Date.now();
+  S.syncErr = false; S.conflict = false;
+  if (S.rev !== rev) { saveDraft(); queueSave(); return; } // edited during the save: those edits still need saving
+  S.dirty = false;
+  clearTimeout(draftTimer);
   LS.del('draft');
-  toast('Saved to GitHub. The site updates within a minute or two.');
 }
 async function forceSave() {
   closeModal();
   S.syncing = true; renderSync();
   try { const st = settings(); const remote = await ghGet(st); await push(st, remote?.sha); }
-  catch (e) { S.syncErr = true; toast(e.message, 'error'); }
+  catch (e) { saveFailed(e); }
   finally { S.syncing = false; renderSync(); }
 }
 /** Load the newer remote copy; carry over comments added locally that it lacks. */
@@ -911,19 +958,22 @@ async function mergeLoad() {
     if (!rt) continue;
     for (const c of t.comments) if (!rt.comments.some((x) => x.at === c.at && x.text === c.text)) { rt.comments.push(c); added++; }
   }
-  if (added) { touch(); toast(`Loaded the latest version and kept ${added} of your comment(s). Save again to share them.`); }
+  if (added) { touch(); toast(`Loaded the latest version and kept ${added} of your comment(s).`); }
 }
-async function reloadRemote(force) {
+async function reloadRemote(force, quiet = false) {
+  const rev = S.rev;
   try {
     const f = await loadRemote();
     if (!f) return;
-    if (!force && f.sha && f.sha === S.sha) { toast('Already up to date.'); return; }
+    if (!force && !savedByOther(f.sha)) { if (!quiet) toast('Already up to date.'); return; }
     const { data, crypt } = await decryptText(f.text, S.pass);
-    S.data = normalize(data); S.crypt = crypt; S.sha = f.sha; S.dirty = false; S.syncErr = false;
+    if (!force && (S.rev !== rev || (quiet && modalOpen()))) return; // edited meanwhile: keep the edits
+    S.data = normalize(data); S.crypt = crypt; S.sha = f.sha; S.dirty = false; S.syncErr = false; S.conflict = false;
+    clearTimeout(draftTimer);
     LS.del('draft');
     render();
     if (!force) toast('Loaded the latest version.');
-  } catch (e) { toast(e.message, 'error'); }
+  } catch (e) { if (!quiet) toast(e.message, 'error'); }
 }
 
 /* ============================== lock / unlock ============================== */
@@ -960,6 +1010,7 @@ async function unlock(pass, remember) {
     $('#lock').hidden = true;
     $('#app').hidden = false;
     render();
+    queueSave();
   } catch (e) {
     err.textContent = e.message;
     $('#lock-btn').textContent = createMode ? 'Create organizer' : 'Unlock';
@@ -972,8 +1023,11 @@ async function maybeRestoreDraft(pass) {
   if (!dr) return;
   try {
     const { data } = await decryptText(dr.text, pass);
+    // The page closed during a save that did reach GitHub: the shared copy is this browser's own.
+    const own = dr.sent && dr.sent === S.sha;
+    if (own && data.meta.updated <= S.data.meta.updated) { LS.del('draft'); return; }
     // Drafts from before versions were tracked have no base: compare times instead.
-    const remoteNewer = dr.base ? dr.base !== S.sha : Date.parse(S.data.meta.updated) > dr.at;
+    const remoteNewer = own ? false : dr.base ? dr.base !== S.sha : Date.parse(S.data.meta.updated) > dr.at;
     const when = new Date(dr.at).toLocaleString();
     if (confirm(`You have unsaved changes in this browser from ${when}.${remoteNewer ? '\n\nNote: the shared copy has changed since then.' : ''}\n\nOK = restore them, Cancel = discard them.`)) {
       S.data = normalize(data); S.dirty = true;
@@ -1133,6 +1187,13 @@ document.addEventListener('keydown', (e) => {
   else if (e.key === 'ArrowRight' && ['calendar', 'week'].includes(S.view)) ACT.nav({ dataset: { d: '1' } });
   else if ('1234'.includes(e.key)) ACT.view({ dataset: { v: ['calendar', 'week', 'timeline', 'checklist'][+e.key - 1] } });
 });
+// Leaving the tab saves at once; coming back picks up what others saved.
+document.addEventListener('visibilitychange', () => {
+  if (!S.data || !canSync()) return;
+  if (document.hidden) queueSave(0);
+  else if (!S.dirty && !S.syncing && !modalOpen()) reloadRemote(false, true);
+});
+window.addEventListener('online', () => { if (S.data) queueSave(500); });
 window.addEventListener('beforeunload', (e) => { if (S.dirty && canSync()) { e.preventDefault(); e.returnValue = ''; } });
 
 $('#lock-form').addEventListener('submit', (e) => {

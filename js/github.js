@@ -13,7 +13,7 @@ async function fail(r) {
   const j = await r.json().catch(() => ({}));
   const hint = r.status === 401 ? ' (token invalid or expired)'
     : r.status === 403 || r.status === 404 ? ' (check owner/repo and that the token can write Contents)' : '';
-  return new Error(`GitHub ${r.status}: ${j.message || r.statusText}${hint}`);
+  return Object.assign(new Error(`GitHub ${r.status}: ${j.message || r.statusText}${hint}`), { status: r.status });
 }
 
 /** Returns { text, sha } or null when the file does not exist. */

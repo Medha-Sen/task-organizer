@@ -15,9 +15,9 @@ Every task and subtask needs a **start date, a due date and a description of wha
 Keyboard: `N` new task · `T` today · `←/→` previous/next · `1–5` switch view · `Esc` close.
 
 ## Saving & sharing
-- **Owner:** Settings → GitHub sync → paste a fine-grained token (only this repository, *Contents: Read and write*). After that, **Save to GitHub** commits the encrypted `data/tasks.enc`, and Pages serves the new version within a minute or two.
+- **Owner:** Settings → GitHub sync → paste a fine-grained token (only this repository, *Contents: Read and write*). After that, changes save by themselves about 10 seconds after the last edit (or click **Save now**). Each save commits the encrypted `data/tasks.enc`; people viewing without a token see it once Pages updates, usually within a minute or two.
 - **Collaborators:** open the Pages URL and enter the passphrase. Without a token it's view mode: edits and comments stay in their browser. To save comments they need a *classic* token with `repo` scope (fine-grained tokens only reach repositories you own).
-- If two people save at the same time, the app notices and offers to load the newer copy while keeping your comments.
+- If someone else saved first, the app pauses automatic saving and asks whether to load their copy (keeping your comments) or overwrite it.
 
 ## Outlook
 - **Export (calendar icon):** downloads an `.ics` file with a reminder on each deadline, optional "start" reminders and optional all-day work spans. Import it into Outlook: *Add calendar → Upload from file*. Import into a separate calendar (e.g. "PhD Tasks") so you can delete it and re-import after big changes.
